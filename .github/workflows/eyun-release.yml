@@ -1,11 +1,11 @@
-# 逸云版 CC Switch：定时同步上游正式版，测试、编译并签名 Windows x64 MSI，发布为预发布。
+# 逸云版 CC Switch：定时同步上游正式版，测试、编译并签名 Windows x64 MSI，发布为最新正式版。
 #
 # 流程：detect → sync → test → build → release；任一步失败由 report-failure 记录。
 # - 每天检查一次上游 farion1231/cc-switch 的正式版标签（vX.Y.Z）。比 .eyun/upstream-version
 #   新时，用 .eyun/sync-upstream.sh 把上游改动套到 eyun 分支，冲突时停止，不出包。
-# - 编译通过后，eyun 分支快进到同步提交，并创建预发布 eyun-vX.Y.Z（附 latest.json）。
-#   预发布不会被客户端“检查更新”看到；确认无误后在 GitHub 上把它设为正式版本（Latest），
-#   用户手动检查更新时才会获取。
+# - 编译通过后，eyun 分支快进到同步提交，并创建发布 eyun-vX.Y.Z（附 latest.json），直接设为 Latest。
+#   客户端不会自动推送，用户在“关于”页手动检查更新时才会获取。
+#   需要撤回时，在 GitHub 上把该发布的 Release label 改为 Pre-release，客户端回落到上一个正式版。
 # - 手动运行并勾选 force_rebuild：不同步上游，按当前 eyun 分支重新编译并覆盖同版本的发布文件。
 #
 # 需要的 Secrets：TAURI_SIGNING_PRIVATE_KEY、TAURI_SIGNING_PRIVATE_KEY_PASSWORD（逸云更新签名私钥）。
@@ -302,7 +302,7 @@ jobs:
           retention-days: 7
 
   release:
-    name: 发布预发布版本
+    name: 发布正式版本
     needs: [detect, sync, build]
     runs-on: ubuntu-24.04
     env:
@@ -343,25 +343,27 @@ jobs:
           gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/eyun" -f sha="$SHA" -F force=false > /dev/null
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/eyun-sync/$TAG" > /dev/null || true
 
-      - name: Create or update pre-release
+      # 测试、定制检查和 MSI 校验都已通过，直接设为 Latest：用户手动“检查更新”即可获取
+      - name: Create or update release
         run: |
           set -euo pipefail
           cat > notes.md <<EOF
           基于上游 CC Switch [$TAG](https://github.com/farion1231/cc-switch/releases/tag/$TAG) 自动编译的逸云版，仅 Windows x64。
 
           - 安装包：\`CC-Switch-Eyun-$TAG-Windows-x64.msi\`，SHA-256 见 \`SHA256SUMS.txt\`
-          - 这是预发布版本，客户端“检查更新”暂时看不到。确认无误后，在 GitHub 上编辑本发布，取消 “Set as a pre-release” 并勾选 “Set as the latest release”，用户手动检查更新时才会获取。
+          - 已设为最新正式版，客户端在“关于”页手动点“检查更新”即可获取，不会自动推送。
+          - 如需撤回：编辑本发布，把 Release label 改为 Pre-release，客户端会回落到上一个正式版。
           - 安装包未做 Authenticode 代码签名，Windows SmartScreen 可能提示。
           EOF
           if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --clobber release-assets/*
           else
             gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" \
-              --target "$SHA" --prerelease \
+              --target "$SHA" --latest \
               --title "CC Switch 逸云版 $TAG" --notes-file notes.md \
               release-assets/*
           fi
-          echo "### 已发布预发布版本 [$RELEASE_TAG](https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG)" >> "$GITHUB_STEP_SUMMARY"
+          echo "### 已发布最新正式版 [$RELEASE_TAG](https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG)" >> "$GITHUB_STEP_SUMMARY"
 
   report-failure:
     name: 记录失败
