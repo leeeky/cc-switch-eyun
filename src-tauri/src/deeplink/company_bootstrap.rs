@@ -5,10 +5,16 @@ use std::{
     collections::HashSet,
     fs::OpenOptions,
     io::{Read, Write},
+    time::{Duration, Instant},
 };
 use zeroize::Zeroize;
 
 const MAX_BOOTSTRAP_BYTES: usize = 16 * 1024;
+/// 安装向导的可执行文件名（安装器项目 WindowsInstaller.csproj 的 AssemblyName）
+const INSTALLER_EXECUTABLE: &str = "ClaudeInstallWizard.exe";
+/// 安装器在 CC Switch 连上管道后立即写入请求，正常情况下远小于这个时间
+const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const PIPE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PROVIDER_ID: &str = "eyunai-company-managed";
 const PROVIDER_NAME: &str = "逸云数智";
 const PROVIDER_HOMEPAGE: &str = "https://www.eyunai.net";
@@ -211,7 +217,7 @@ pub(crate) fn apply_company_bootstrap_pipe(state: &AppState, pipe_name: &str) {
         Ok(pipe) => pipe,
         Err(_) => return,
     };
-    if !is_installer_pipe_client(&pipe) {
+    if !is_installer_pipe_server(&pipe) {
         return;
     }
 
@@ -226,34 +232,128 @@ pub(crate) fn apply_company_bootstrap_pipe(state: &AppState, pipe_name: &str) {
     write_response(&mut pipe, &response);
 }
 
+/// 管道由逸云安装向导创建（安装器项目 EyunCcSwitchBootstrapClient.cs）。
+/// 本进程是管道客户端，所以要校验的是服务端进程，而不是客户端（客户端就是自己）。
+///
+/// 安装向导没有 Authenticode 签名，这里只能按可执行文件名识别。能以当前用户身份
+/// 运行程序的进程本来就能直接改 CC Switch 的配置，这项校验挡的是其它程序误用该参数。
 #[cfg(windows)]
-fn is_installer_pipe_client(pipe: &std::fs::File) -> bool {
+fn is_installer_pipe_server(pipe: &std::fs::File) -> bool {
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
-    let mut client_process_id = 0_u32;
-    let succeeded = unsafe {
-        windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
-            pipe.as_raw_handle(),
-            &mut client_process_id,
+    let mut server_process_id = 0_u32;
+    let succeeded =
+        unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server_process_id) } != 0;
+    if !succeeded || server_process_id == 0 || server_process_id == std::process::id() {
+        return false;
+    }
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, server_process_id) };
+    if process.is_null() {
+        return false;
+    }
+    let mut image = vec![0_u16; 32 * 1024];
+    let mut image_len = image.len() as u32;
+    let queried = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            image.as_mut_ptr(),
+            &mut image_len,
         )
     } != 0;
-    succeeded && client_process_id == std::process::id()
+    unsafe { CloseHandle(process) };
+    if !queried {
+        return false;
+    }
+
+    let image = std::ffi::OsString::from_wide(&image[..image_len as usize]);
+    is_installer_executable(std::path::Path::new(&image))
+}
+
+fn is_installer_executable(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(INSTALLER_EXECUTABLE))
+}
+
+/// 在截止时间前读满 `buffer`。管道是同步句柄，直接 `read` 会在安装器不写数据时
+/// 永久阻塞（启动时会卡住 setup，二次启动时会卡住单实例回调），所以先用
+/// `PeekNamedPipe` 确认有数据再读。
+#[cfg(windows)]
+fn read_exact_before(
+    pipe: &mut std::fs::File,
+    buffer: &mut [u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let mut filled = 0;
+    while filled < buffer.len() {
+        let mut available = 0_u32;
+        let peeked = unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        if !peeked {
+            // 安装器已关闭管道
+            return Err(Error::last_os_error());
+        }
+        if available == 0 {
+            if Instant::now() >= deadline {
+                return Err(Error::from(ErrorKind::TimedOut));
+            }
+            std::thread::sleep(PIPE_POLL_INTERVAL);
+            continue;
+        }
+
+        let end = filled + (buffer.len() - filled).min(available as usize);
+        let read = pipe.read(&mut buffer[filled..end])?;
+        if read == 0 {
+            return Err(Error::from(ErrorKind::UnexpectedEof));
+        }
+        filled += read;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 fn read_bootstrap(pipe: &mut std::fs::File) -> Result<CompanyBootstrap, String> {
+    let deadline = Instant::now() + PIPE_READ_TIMEOUT;
+    let read_error = |error: std::io::Error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            "等待安装器配置请求超时。".to_string()
+        } else {
+            "无法读取安装器配置请求。".to_string()
+        }
+    };
+
     let mut length = [0_u8; 4];
-    pipe.read_exact(&mut length)
-        .map_err(|_| "无法读取安装器配置请求。".to_string())?;
+    read_exact_before(pipe, &mut length, deadline).map_err(read_error)?;
     let length = u32::from_le_bytes(length) as usize;
     if length == 0 || length > MAX_BOOTSTRAP_BYTES {
         return Err("安装器配置请求大小无效。".to_string());
     }
 
     let mut json = vec![0; length];
-    if pipe.read_exact(&mut json).is_err() {
+    if let Err(error) = read_exact_before(pipe, &mut json, deadline) {
         json.fill(0);
-        return Err("安装器配置请求不完整。".to_string());
+        return Err(read_error(error));
     }
     let parsed = serde_json::from_slice(&json).map_err(|_| "安装器配置请求格式无效。".to_string());
     json.fill(0);
@@ -275,12 +375,27 @@ fn write_response(pipe: &mut std::fs::File, response: &CompanyBootstrapResponse)
 #[cfg(test)]
 mod tests {
     use super::{
-        provider_id_owned_by_company, target_spec, validate_bootstrap, CompanyBootstrap,
-        CompanyBootstrapTarget, PROVIDER_HOMEPAGE, PROVIDER_ID, PROVIDER_NAME,
+        is_installer_executable, provider_id_owned_by_company, target_spec, validate_bootstrap,
+        CompanyBootstrap, CompanyBootstrapTarget, PROVIDER_HOMEPAGE, PROVIDER_ID, PROVIDER_NAME,
     };
     use crate::app_config::AppType;
     use crate::deeplink::provider::build_provider_from_request;
     use crate::deeplink::DeepLinkImportRequest;
+    use std::path::Path;
+
+    #[test]
+    fn installer_executable_is_matched_by_file_name_only() {
+        assert!(is_installer_executable(Path::new(
+            r"C:\Users\a\AppData\Local\Temp\EyunInstallWizard\0123\ClaudeInstallWizard.exe"
+        )));
+        assert!(is_installer_executable(Path::new(
+            r"D:\x\claudeinstallwizard.EXE"
+        )));
+        assert!(!is_installer_executable(Path::new(r"C:\x\cc-switch.exe")));
+        assert!(!is_installer_executable(Path::new(
+            r"C:\ClaudeInstallWizard.exe\evil.exe"
+        )));
+    }
 
     #[test]
     fn target_specs_keep_each_clients_protocol_and_endpoint() {
