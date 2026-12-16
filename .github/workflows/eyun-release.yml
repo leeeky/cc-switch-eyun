@@ -1,0 +1,388 @@
+# 逸云版 CC Switch：定时同步上游正式版，测试、编译并签名 Windows x64 MSI，发布为预发布。
+#
+# 流程：detect → sync → test → build → release；任一步失败由 report-failure 记录。
+# - 每天检查一次上游 farion1231/cc-switch 的正式版标签（vX.Y.Z）。比 .eyun/upstream-version
+#   新时，用 .eyun/sync-upstream.sh 把上游改动套到 eyun 分支，冲突时停止，不出包。
+# - 编译通过后，eyun 分支快进到同步提交，并创建预发布 eyun-vX.Y.Z（附 latest.json）。
+#   预发布不会被客户端“检查更新”看到；确认无误后在 GitHub 上把它设为正式版本（Latest），
+#   用户手动检查更新时才会获取。
+# - 手动运行并勾选 force_rebuild：不同步上游，按当前 eyun 分支重新编译并覆盖同版本的发布文件。
+#
+# 需要的 Secrets：TAURI_SIGNING_PRIVATE_KEY、TAURI_SIGNING_PRIVATE_KEY_PASSWORD（逸云更新签名私钥）。
+# 定时触发只在默认分支上生效，仓库默认分支须为 eyun。
+name: Eyun 同步与发布
+
+on:
+  schedule:
+    - cron: "17 2 * * *" # 每天 10:17（北京时间）
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 不同步上游，重新编译当前版本并覆盖其发布文件
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: eyun-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: https://github.com/farion1231/cc-switch.git
+
+jobs:
+  detect:
+    name: 检查上游版本
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      base_tag: ${{ steps.plan.outputs.base_tag }}
+      upstream_tag: ${{ steps.plan.outputs.upstream_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: eyun
+
+      - name: 决定本次要做什么
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+          base=$(tr -d '[:space:]' < .eyun/upstream-version)
+          latest=$(git ls-remote --tags --refs "$UPSTREAM_REPO" 'refs/tags/v*' \
+            | awk '{sub("refs/tags/", "", $2); print $2}' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          test -n "$latest"
+          newest=$(printf '%s\n%s\n' "$base" "$latest" | sort -V | tail -n 1)
+
+          if [ "$FORCE_REBUILD" = "true" ]; then
+            mode=rebuild
+          elif [ "$latest" != "$base" ] && [ "$newest" = "$latest" ]; then
+            mode=sync
+          elif ! gh release view "eyun-$base" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # 已同步但还没有对应发布（例如上次发布失败）：补编译
+            mode=rebuild
+          else
+            mode=none
+          fi
+
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          echo "base_tag=$base" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=$latest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 上游版本检查"
+            echo "- 逸云分支当前基于：\`$base\`"
+            echo "- 上游最新正式版：\`$latest\`"
+            echo "- 本次操作：\`$mode\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sync:
+    name: 同步上游改动
+    needs: detect
+    if: needs.detect.outputs.mode != 'none'
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.result.outputs.sha }}
+      tag: ${{ steps.result.outputs.tag }}
+      version: ${{ steps.result.outputs.version }}
+    env:
+      MODE: ${{ needs.detect.outputs.mode }}
+      BASE_TAG: ${{ needs.detect.outputs.base_tag }}
+      NEW_TAG: ${{ needs.detect.outputs.upstream_tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: eyun
+          fetch-depth: 0
+
+      - name: 拉取上游标签
+        if: env.MODE == 'sync'
+        run: |
+          set -euo pipefail
+          git fetch --no-tags "$UPSTREAM_REPO" \
+            "+refs/tags/$BASE_TAG:refs/tags/$BASE_TAG" \
+            "+refs/tags/$NEW_TAG:refs/tags/$NEW_TAG"
+
+      # 同步脚本用 cargo metadata 补齐 Cargo.lock，编译器版本以上游新标签的 rust-toolchain.toml 为准
+      - name: Read pinned Rust toolchain
+        if: env.MODE == 'sync'
+        id: rust-toolchain
+        run: |
+          channel=$(git show "$NEW_TAG:rust-toolchain.toml" | sed -nE 's/^channel *= *"([^"]+)".*/\1/p')
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        if: env.MODE == 'sync'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: 套用上游改动
+        if: env.MODE == 'sync'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          conflict_file="$RUNNER_TEMP/conflicts.txt"
+          status=0
+          EYUN_CONFLICT_FILE="$conflict_file" bash .eyun/sync-upstream.sh "$NEW_TAG" || status=$?
+          if [ "$status" -eq 2 ]; then
+            {
+              echo "### 同步上游 $NEW_TAG 时与逸云改动冲突"
+              echo "需要在本地手动合并以下文件，然后推送到 eyun 分支："
+              echo '```'
+              cat "$conflict_file"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
+      - name: 检查逸云定制
+        run: node .eyun/check-invariants.mjs
+
+      - name: 推送同步分支
+        if: env.MODE == 'sync'
+        run: git push --force origin "HEAD:refs/heads/eyun-sync/$NEW_TAG"
+
+      - name: 输出版本
+        id: result
+        run: |
+          set -euo pipefail
+          tag=$(tr -d '[:space:]' < .eyun/upstream-version)
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [ "v$version" != "$tag" ]; then
+            echo "::error::tauri.conf.json 版本 $version 与上游标签 $tag 不一致"
+            exit 1
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: 类型检查与单元测试
+    needs: sync
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+
+      - name: Setup pnpm
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          corepack install
+          pnpm --version
+
+      - name: Install frontend deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test:unit
+
+  build:
+    name: 编译 Windows x64 MSI
+    needs: [sync, test]
+    runs-on: windows-2022
+    env:
+      TAG: ${{ needs.sync.outputs.tag }}
+      VERSION: ${{ needs.sync.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+
+      # rust-toolchain.toml 是编译器版本的唯一来源
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: eyun-windows-x64
+
+      - name: Setup pnpm
+        shell: bash
+        env:
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+        run: |
+          corepack enable
+          corepack install
+          pnpm --version
+
+      - name: Install frontend deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare Tauri signing key
+        uses: ./.github/actions/prepare-tauri-signing-key
+        with:
+          private-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+
+      - name: Build MSI
+        shell: pwsh
+        run: pnpm tauri build --bundles msi
+
+      - name: Verify and collect assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = Get-ChildItem 'src-tauri/target/release/bundle/msi' -Filter *.msi | Select-Object -First 1
+          if ($null -eq $msi) { throw 'No MSI found' }
+          $sig = "$($msi.FullName).sig"
+          if (-not (Test-Path $sig)) { throw "Updater signature not found for $($msi.Name)" }
+
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($msi.FullName, 0))
+          function Get-MsiProperty([string] $name) {
+            $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @("SELECT ``Value`` FROM ``Property`` WHERE ``Property``='$name'"))
+            $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
+            $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+            $value = if ($null -ne $record) { $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, 1) } else { $null }
+            $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null) | Out-Null
+            return $value
+          }
+          $manufacturer = Get-MsiProperty 'Manufacturer'
+          $productVersion = Get-MsiProperty 'ProductVersion'
+          $reboot = Get-MsiProperty 'REBOOT'
+          Write-Host "Manufacturer=$manufacturer ProductVersion=$productVersion REBOOT=$reboot"
+          if ($manufacturer -ne 'EyunAI') { throw "MSI Manufacturer must be EyunAI (found: '$manufacturer')" }
+          if ($productVersion -ne $env:VERSION) { throw "MSI ProductVersion must be $env:VERSION (found: '$productVersion')" }
+          if ($reboot -ne 'ReallySuppress') { throw "MSI must set REBOOT=ReallySuppress (found: '$reboot')" }
+
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $dest = "CC-Switch-Eyun-$env:TAG-Windows-x64.msi"
+          Copy-Item $msi.FullName (Join-Path release-assets $dest)
+          Copy-Item $sig (Join-Path release-assets "$dest.sig")
+          $hash = (Get-FileHash (Join-Path release-assets $dest) -Algorithm SHA256).Hash
+          "$hash  $dest" | Out-File -FilePath release-assets/SHA256SUMS.txt -Encoding ascii
+          Get-ChildItem release-assets | Format-Table Name, Length
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: eyun-windows-x64
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: 发布预发布版本
+    needs: [detect, sync, build]
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MODE: ${{ needs.detect.outputs.mode }}
+      SHA: ${{ needs.sync.outputs.sha }}
+      TAG: ${{ needs.sync.outputs.tag }}
+      VERSION: ${{ needs.sync.outputs.version }}
+      RELEASE_TAG: eyun-${{ needs.sync.outputs.tag }}
+    steps:
+      - name: Download assets
+        uses: actions/download-artifact@v8
+        with:
+          name: eyun-windows-x64
+          path: release-assets
+
+      - name: Generate latest.json
+        run: |
+          set -euo pipefail
+          msi="CC-Switch-Eyun-$TAG-Windows-x64.msi"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE_TAG/$msi"
+          jq -n \
+            --arg version "$VERSION" \
+            --arg notes "CC Switch 逸云版 $TAG" \
+            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --arg url "$url" \
+            --rawfile signature "release-assets/$msi.sig" \
+            '{version: $version, notes: $notes, pub_date: $pub_date,
+              platforms: {"windows-x86_64": {signature: ($signature | rtrimstr("\n")), url: $url}}}' \
+            > release-assets/latest.json
+          cat release-assets/latest.json
+
+      # 先把 eyun 快进到同步提交：发布失败时，下次运行会发现缺少发布并补编译
+      - name: Fast-forward eyun branch
+        if: env.MODE == 'sync'
+        run: |
+          set -euo pipefail
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/eyun" -f sha="$SHA" -F force=false > /dev/null
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/eyun-sync/$TAG" > /dev/null || true
+
+      - name: Create or update pre-release
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          基于上游 CC Switch [$TAG](https://github.com/farion1231/cc-switch/releases/tag/$TAG) 自动编译的逸云版，仅 Windows x64。
+
+          - 安装包：\`CC-Switch-Eyun-$TAG-Windows-x64.msi\`，SHA-256 见 \`SHA256SUMS.txt\`
+          - 这是预发布版本，客户端“检查更新”暂时看不到。确认无误后，在 GitHub 上编辑本发布，取消 “Set as a pre-release” 并勾选 “Set as the latest release”，用户手动检查更新时才会获取。
+          - 安装包未做 Authenticode 代码签名，Windows SmartScreen 可能提示。
+          EOF
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --clobber release-assets/*
+          else
+            gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" \
+              --target "$SHA" --prerelease \
+              --title "CC Switch 逸云版 $TAG" --notes-file notes.md \
+              release-assets/*
+          fi
+          echo "### 已发布预发布版本 [$RELEASE_TAG](https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG)" >> "$GITHUB_STEP_SUMMARY"
+
+  report-failure:
+    name: 记录失败
+    needs: [detect, sync, test, build, release]
+    if: failure()
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.detect.outputs.upstream_tag }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update issue
+        run: |
+          set -euo pipefail
+          title="逸云版同步或发布失败：上游 $TAG"
+          body="运行记录：$RUN_URL"$'\n\n'"同步冲突时，运行摘要里列出了需要手动合并的文件。"
+          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number' 2>/dev/null || true)
+          if [ -n "$number" ]; then
+            gh issue comment "$number" -R "$GITHUB_REPOSITORY" --body "$body" \
+              || echo "::warning::无法评论 Issue #$number"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body" \
+              || echo "::warning::无法创建 Issue（仓库可能未开启 Issues），请查看运行记录：$RUN_URL"
+          fi
