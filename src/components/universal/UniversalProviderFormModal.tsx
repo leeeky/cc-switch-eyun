@@ -13,6 +13,7 @@ import JsonEditor from "@/components/JsonEditor";
 import type { UniversalProvider, UniversalProviderModels } from "@/types";
 import {
   universalProviderPresets,
+  customUniversalProviderPreset,
   createUniversalProviderFromPreset,
   type UniversalProviderPreset,
 } from "@/config/universalProviderPresets";
@@ -85,8 +86,9 @@ export function UniversalProviderFormModal({
       );
       setSelectedPreset(preset || null);
     } else {
-      // 新建模式：使用传入的预设或默认选择第一个预设
-      const defaultPreset = initialPreset || universalProviderPresets[0];
+      const defaultPreset = initialPreset?.isCustomTemplate
+        ? initialPreset
+        : customUniversalProviderPreset;
       setSelectedPreset(defaultPreset);
       setName(defaultPreset.name);
       setBaseUrl("");
@@ -209,7 +211,7 @@ requires_openai_auth = true`;
           models,
         }
       : createUniversalProviderFromPreset(
-          selectedPreset || universalProviderPresets[0],
+          selectedPreset || customUniversalProviderPreset,
           crypto.randomUUID(),
           baseUrl.trim(),
           apiKey.trim(),
@@ -268,7 +270,7 @@ requires_openai_auth = true`;
           models,
         }
       : createUniversalProviderFromPreset(
-          selectedPreset || universalProviderPresets[0],
+          selectedPreset || customUniversalProviderPreset,
           crypto.randomUUID(),
           baseUrl.trim(),
           apiKey.trim(),
@@ -367,7 +369,7 @@ requires_openai_auth = true`;
               })}
             </Label>
             <div className="flex flex-wrap gap-2">
-              {universalProviderPresets.map((preset) => (
+              {[customUniversalProviderPreset].map((preset) => (
                 <button
                   key={preset.providerType}
                   type="button"

@@ -55,6 +55,21 @@ const NEWAPI_DEFAULT_MODELS: UniversalProviderModels = {
   },
 };
 
+export const customUniversalProviderPreset: UniversalProviderPreset = {
+  name: "自定义网关",
+  providerType: "custom_gateway",
+  defaultApps: {
+    claude: true,
+    codex: true,
+    gemini: true,
+  },
+  defaultModels: NEWAPI_DEFAULT_MODELS,
+  icon: "openai",
+  iconColor: "#6366F1",
+  description: "自定义配置的 API 网关",
+  isCustomTemplate: true,
+};
+
 /**
  * 统一供应商预设列表
  */
@@ -74,20 +89,7 @@ export const universalProviderPresets: UniversalProviderPreset[] = [
     description:
       "NewAPI 是一个可自部署的 API 网关，支持 Anthropic、OpenAI、Gemini 等多种协议",
   },
-  {
-    name: "自定义网关",
-    providerType: "custom_gateway",
-    defaultApps: {
-      claude: true,
-      codex: true,
-      gemini: true,
-    },
-    defaultModels: NEWAPI_DEFAULT_MODELS,
-    icon: "openai",
-    iconColor: "#6366F1",
-    description: "自定义配置的 API 网关",
-    isCustomTemplate: true,
-  },
+  customUniversalProviderPreset,
 ];
 
 /**

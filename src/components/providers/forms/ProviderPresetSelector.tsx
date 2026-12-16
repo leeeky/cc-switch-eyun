@@ -25,7 +25,7 @@ import type { QoderProviderPreset } from "@/config/qoderProviderPresets";
 import type { ProviderCategory } from "@/types";
 import type { AppId } from "@/lib/api";
 import {
-  universalProviderPresets,
+  customUniversalProviderPreset,
   type UniversalProviderPreset,
 } from "@/config/universalProviderPresets";
 import { cn } from "@/lib/utils";
@@ -156,13 +156,18 @@ interface ProviderPresetSelectorProps {
  */
 export function ProviderPresetSelector({
   selectedPresetId,
-  presetEntries,
+  presetEntries: allPresetEntries,
   onPresetChange,
   onUniversalPresetSelect,
   onManageUniversalProviders,
   barAction,
   claudeOfficialBlocked,
 }: Readonly<ProviderPresetSelectorProps>) {
+  const presetEntries = useMemo(
+    () =>
+      allPresetEntries.filter(({ preset }) => preset.category === "official"),
+    [allPresetEntries],
+  );
   const step = usePresetStep();
   const registerSelector = step?.registerSelector;
   useEffect(() => registerSelector?.(), [registerSelector]);
@@ -613,7 +618,7 @@ function PresetPicker({
   const matchingUniversal = useMemo(
     () =>
       onUniversalPresetSelect
-        ? universalProviderPresets.filter((preset) =>
+        ? [customUniversalProviderPreset].filter((preset) =>
             preset.name.toLowerCase().includes(query.trim().toLowerCase()),
           )
         : [],
@@ -668,8 +673,9 @@ function PresetPicker({
 
   const nothing =
     searching &&
-    matching.length === 0 &&
-    (category !== "universal" || matchingUniversal.length === 0);
+    (category === "universal"
+      ? matchingUniversal.length === 0
+      : shown.length === 0);
 
   return (
     <div className="flex h-full min-h-0 flex-col">

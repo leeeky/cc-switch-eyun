@@ -430,10 +430,14 @@ describe("preset families", () => {
 
 function TwoSteps({
   onPresetChange,
+  onUniversalPresetSelect,
   presetEntries = entries,
   appId = "claude",
 }: {
   onPresetChange: (id: string) => void;
+  onUniversalPresetSelect?: React.ComponentProps<
+    typeof ProviderPresetSelector
+  >["onUniversalPresetSelect"];
   presetEntries?: PresetEntry[];
   appId?: AppId;
 }) {
@@ -456,6 +460,7 @@ function TwoSteps({
         <ProviderPresetSelector
           selectedPresetId={selected}
           presetEntries={presetEntries}
+          onUniversalPresetSelect={onUniversalPresetSelect}
           onPresetChange={(id) => {
             setSelected(id);
             setApiKey("");
@@ -472,6 +477,13 @@ function TwoSteps({
       </form>
     </PresetStepContext.Provider>
   );
+}
+
+function asOfficialPresets(presets: PresetEntry[]): PresetEntry[] {
+  return presets.map(({ id, preset }) => ({
+    id,
+    preset: { ...preset, category: "official" },
+  }));
 }
 
 describe("ProviderPresetSelector", () => {
@@ -495,13 +507,7 @@ describe("ProviderPresetSelector", () => {
       within(host)
         .getAllByRole("heading")
         .map((heading) => heading.textContent),
-    ).toEqual([
-      "providerPreset.group.login",
-      "providerPreset.group.vendor",
-      "providerPreset.group.thirdparty",
-      "providerPreset.group.cloud",
-      "providerPreset.group.local",
-    ]);
+    ).toEqual(["providerPreset.group.login"]);
     const login = within(host).getByRole("region", {
       name: "providerPreset.group.login",
     });
@@ -509,19 +515,19 @@ describe("ProviderPresetSelector", () => {
       within(login)
         .getAllByRole("button")
         .map((button) => button.getAttribute("aria-label")),
-    ).toEqual(["GitHub Copilot", "preset.alpha"]);
+    ).toEqual(["preset.alpha"]);
     expect(
-      within(
-        within(host).getByRole("region", {
-          name: "providerPreset.group.cloud",
-        }),
-      ).getByRole("button", { name: "AWS Bedrock" }),
-    ).toBeInTheDocument();
+      within(host).queryByRole("button", { name: "AWS Bedrock" }),
+    ).not.toBeInTheDocument();
 
-    await user.click(within(host).getByText("preset.zhipu"));
-    expect(onPresetChange).toHaveBeenCalledWith("zhipu");
+    await user.click(
+      within(host).getByRole("button", { name: "preset.alpha" }),
+    );
+    expect(onPresetChange).toHaveBeenCalledWith("alpha");
     expect(screen.queryByTestId("host")).not.toBeInTheDocument();
-    expect(screen.getByText("open.bigmodel.cn")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "providerPreset.change" }),
+    ).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: "providerPreset.change" }),
@@ -619,21 +625,48 @@ describe("ProviderPresetSelector", () => {
     await user.click(
       within(host).getByRole("button", { name: /providerPreset.group.login/ }),
     );
-    expect(within(host).getByText("GitHub Copilot")).toBeInTheDocument();
+    expect(
+      within(host).getByRole("button", { name: "preset.alpha" }),
+    ).toBeInTheDocument();
+    expect(within(host).queryByText("GitHub Copilot")).not.toBeInTheDocument();
     expect(within(host).queryByText("Gamma")).not.toBeInTheDocument();
     expect(
-      within(host).getByText("providerPreset.loginWith.github"),
-    ).toBeInTheDocument();
+      within(host).queryByText("providerPreset.loginWith.github"),
+    ).not.toBeInTheDocument();
 
     const search = within(host).getByRole("textbox", {
       name: "providerPreset.searchAriaLabel",
     });
-    await user.type(search, "zzz");
+    await user.type(search, "Gamma");
     await user.click(document.body);
-    expect(search).toHaveValue("zzz");
+    expect(search).toHaveValue("Gamma");
     expect(
       within(host).getByText("providerPreset.noResults"),
     ).toBeInTheDocument();
+  });
+
+  it("offers only the custom gateway in the universal preset category", async () => {
+    const user = userEvent.setup();
+    const onUniversalPresetSelect = vi.fn();
+    render(
+      <TwoSteps
+        onPresetChange={vi.fn()}
+        onUniversalPresetSelect={onUniversalPresetSelect}
+      />,
+    );
+    const host = await screen.findByTestId("host");
+    await user.click(
+      within(host).getByRole("button", {
+        name: /providerPreset.group.universal/,
+      }),
+    );
+    expect(
+      within(host).queryByRole("button", { name: "NewAPI" }),
+    ).not.toBeInTheDocument();
+    await user.click(within(host).getByRole("button", { name: "自定义网关" }));
+    expect(onUniversalPresetSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ providerType: "custom_gateway" }),
+    );
   });
 
   it("picks the first version of a merged row, then switches plan and region in the bar", async () => {
@@ -642,15 +675,12 @@ describe("ProviderPresetSelector", () => {
     render(
       <TwoSteps
         onPresetChange={onPresetChange}
-        presetEntries={familyEntries}
+        presetEntries={asOfficialPresets(kimiEntries)}
       />,
     );
     const host = await screen.findByTestId("host");
 
     expect(within(host).getAllByText("Kimi")).toHaveLength(1);
-    expect(
-      within(host).getByText("providerPreset.versionCount"),
-    ).toBeInTheDocument();
     await user.click(within(host).getByRole("button", { name: "Kimi" }));
     expect(onPresetChange).toHaveBeenLastCalledWith("kimi-cn");
 
@@ -700,7 +730,7 @@ describe("ProviderPresetSelector", () => {
     render(
       <TwoSteps
         onPresetChange={onPresetChange}
-        presetEntries={[...entries.slice(0, 1), ...zhipuFamily]}
+        presetEntries={asOfficialPresets(zhipuFamily)}
       />,
     );
     const host = await screen.findByTestId("host");
@@ -728,7 +758,7 @@ describe("ProviderPresetSelector", () => {
     render(
       <TwoSteps
         onPresetChange={onPresetChange}
-        presetEntries={[...entries.slice(0, 1), ...tencentPartial]}
+        presetEntries={asOfficialPresets(tencentPartial)}
       />,
     );
     const host = await screen.findByTestId("host");
@@ -767,7 +797,7 @@ describe("ProviderPresetSelector", () => {
     render(
       <TwoSteps
         onPresetChange={onPresetChange}
-        presetEntries={familyEntries}
+        presetEntries={asOfficialPresets(kimiEntries)}
       />,
     );
     const host = await screen.findByTestId("host");
@@ -824,7 +854,7 @@ describe("ProviderPresetSelector", () => {
     render(
       <TwoSteps
         onPresetChange={onPresetChange}
-        presetEntries={familyEntries}
+        presetEntries={asOfficialPresets(kimiEntries)}
       />,
     );
     const host = await screen.findByTestId("host");
