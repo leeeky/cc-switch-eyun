@@ -30,6 +30,22 @@ check(
   `updater 地址应只有 ${endpoint}，实际为 ${JSON.stringify(updater?.endpoints)}`,
 );
 
+// 版本号跟随上游：三处版本号都必须等于 .eyun/upstream-version，逸云不单独升版本
+const upstreamVersion = read(".eyun/upstream-version").trim().replace(/^v/, "");
+const cargoVersion = read("src-tauri/Cargo.toml").match(
+  /^\[package\][^[]*?^version\s*=\s*"([^"]+)"/m,
+)?.[1];
+for (const [file, version] of [
+  ["src-tauri/tauri.conf.json", conf.version],
+  ["package.json", JSON.parse(read("package.json")).version],
+  ["src-tauri/Cargo.toml", cargoVersion],
+]) {
+  check(
+    version === upstreamVersion,
+    `${file} 的版本号 ${version} 与上游 ${upstreamVersion} 不一致（版本号只跟随上游）`,
+  );
+}
+
 // 逸云配置管道
 check(
   existsSync("src-tauri/src/deeplink/company_bootstrap.rs"),
