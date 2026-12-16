@@ -39,7 +39,7 @@
     "active": true,
     "targets": "all",
     "publisher": "EyunAI",
-    "createUpdaterArtifacts": false,
+    "createUpdaterArtifacts": true,
     "homepage": "https://ccswitch.io",
     "copyright": "Copyright (c) 2025 Jason Young",
     "category": "DeveloperTool",
@@ -65,6 +65,15 @@
     "deep-link": {
       "desktop": {
         "schemes": ["ccswitch"]
+      }
+    },
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM3REEzN0U2MUQwRDI5RTUKUldUbEtRMGQ1amZheDQ4Z24wbCtmeEk3dVpTTGFBV1h6dnlrSXJlaE5BcDE4eWhXalNqTW53WEYK",
+      "endpoints": [
+        "https://github.com/leeeky/cc-switch-eyun/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

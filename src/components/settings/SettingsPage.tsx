@@ -689,10 +689,10 @@ export function SettingsPage({
         );
       case "about":
         return (
+          // 逸云版只允许手动更新：不传 onAutoSave，关于页不显示自动更新开关
           <AboutSection
             isPortable={isPortable}
-            autoUpdateEnabled={settings?.autoUpdateEnabled ?? false}
-            onAutoSave={handleAutoSave}
+            autoUpdateEnabled={false}
           />
         );
     }

@@ -64,9 +64,28 @@ describe("UpdateProvider auto update", () => {
     info: { currentVersion: "4.0.0", availableVersion: version },
   });
 
-  it("starts the background download as soon as the startup check finds a new version", async () => {
-    // 开发构建不主动下载，这里按正式构建测
+  // 逸云版只允许手动更新：启动时不联网检查，只有用户点击“检查更新”才查。
+  it("does not check for updates on startup", async () => {
     vi.stubEnv("DEV", false);
+    mocks.checkForUpdate.mockResolvedValue(available("4.1.0"));
+
+    render(
+      <UpdateProvider>
+        <Probe />
+      </UpdateProvider>,
+    );
+
+    // 上游的启动检查在挂载 1 秒后运行，这里等到 1.5 秒确认它不会发生
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    });
+    expect(mocks.checkForUpdate).not.toHaveBeenCalled();
+    expect(screen.getByTestId("probe")).toHaveTextContent("false:-");
+  });
+
+  it("checks only when the user asks and never starts a background download", async () => {
+    vi.stubEnv("DEV", false);
+    // 即使后端残留开关为开（例如从官方版迁移），前端也不应自动下载
     mocks.status.enabled = true;
     mocks.checkForUpdate.mockResolvedValue(available("4.1.0"));
 
@@ -76,33 +95,11 @@ describe("UpdateProvider auto update", () => {
       </UpdateProvider>,
     );
 
-    // 启动检查在挂载 1 秒后才跑
-    await waitFor(
-      () => expect(mocks.downloadAppUpdate).toHaveBeenCalledTimes(1),
-      { timeout: 3000 },
-    );
-    // 再查一次同一版本不会重复触发下载
     await act(async () => {
       await ctx.checkUpdate();
-      await ctx.refreshAutoUpdate();
     });
-    expect(mocks.downloadAppUpdate).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not download when the toggle is off", async () => {
-    mocks.checkForUpdate.mockResolvedValue(available("4.1.0"));
-
-    render(
-      <UpdateProvider>
-        <Probe />
-      </UpdateProvider>,
-    );
-
-    await waitFor(
-      () => expect(screen.getByTestId("probe")).toHaveTextContent("true:4.1.0"),
-      { timeout: 3000 },
-    );
-    expect(mocks.downloadAppUpdate).not.toHaveBeenCalled();
+    expect(mocks.checkForUpdate).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("probe")).toHaveTextContent("true:4.1.0");
   });
 
   it("treats a downloaded package as an available update even when the online check fails", async () => {

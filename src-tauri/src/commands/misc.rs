@@ -80,11 +80,13 @@ pub async fn copy_text_to_clipboard(text: String) -> Result<bool, String> {
     .map_err(|e| format!("剪贴板任务执行失败: {e}"))?
 }
 
+/// 自动安装失败时的兜底：打开逸云版发布页手动下载。
+/// 不能指向上游发布页，否则用户会装上官方版，覆盖逸云定制。
 #[tauri::command]
 pub async fn check_for_updates(handle: AppHandle) -> Result<bool, String> {
     crate::host_open::open_url(
         &handle,
-        "https://github.com/farion1231/cc-switch/releases/latest",
+        "https://github.com/leeeky/cc-switch-eyun/releases/latest",
     )
     .map_err(|e| format!("打开更新页面失败: {e}"))?;
 
