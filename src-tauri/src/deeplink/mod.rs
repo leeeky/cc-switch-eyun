@@ -9,6 +9,8 @@
 //!
 
 mod codex_link;
+#[cfg(windows)]
+mod company_bootstrap;
 mod grok_link;
 mod icon_fetch;
 mod mcp;
@@ -27,6 +29,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 // Re-export public API
+#[cfg(windows)]
+pub(crate) use company_bootstrap::apply_company_bootstrap_pipe;
 pub use icon_fetch::fetch_deeplink_icon;
 pub use mcp::import_mcp_from_deeplink;
 pub use parser::parse_deeplink_url;

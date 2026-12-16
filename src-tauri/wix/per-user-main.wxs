@@ -56,7 +56,7 @@
         <util:CloseApplication Id="TerminateAppForUpdate" Target="cc-switch.exe"
                                CloseMessage="no" TerminateProcess="0" RebootPrompt="no">AUTOLAUNCHAPP</util:CloseApplication>
         <util:CloseApplication Id="CloseAppForInstall" Target="cc-switch.exe"
-                               CloseMessage="yes" RebootPrompt="no">NOT AUTOLAUNCHAPP</util:CloseApplication>
+                               CloseMessage="yes" TerminateProcess="0" RebootPrompt="no">NOT AUTOLAUNCHAPP</util:CloseApplication>
 
         <!-- Whether the desktop shortcut is still there before this install runs (AppSearch runs before the old version is removed) -->
         <Property Id="DESKTOPSHORTCUTEXISTS">

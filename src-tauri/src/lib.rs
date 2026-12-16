@@ -453,8 +453,19 @@ fn handle_second_instance(app: &tauri::AppHandle, args: Vec<String>) {
         }
     }
 
+    #[cfg(windows)]
+    let company_bootstrap_request = if let Some(pipe_name) = company_bootstrap_pipe_name(&args) {
+        let state = app.state::<AppState>();
+        crate::deeplink::apply_company_bootstrap_pipe(state.inner(), pipe_name);
+        true
+    } else {
+        false
+    };
+    #[cfg(not(windows))]
+    let company_bootstrap_request = false;
+
     // Check for deep link URL in args (mainly for Windows/Linux command line)
-    let mut found_deeplink = false;
+    let mut found_deeplink = company_bootstrap_request;
     for arg in &args {
         if handle_deeplink_url(app, arg, false, "single_instance args") {
             found_deeplink = true;
@@ -469,9 +480,18 @@ fn handle_second_instance(app: &tauri::AppHandle, args: Vec<String>) {
     }
 
     // Show and focus window regardless
-    if let Some(window) = app.get_webview_window("main") {
-        tray::reveal_main_window(&window, "single-instance");
+    if !company_bootstrap_request {
+        if let Some(window) = app.get_webview_window("main") {
+            tray::reveal_main_window(&window, "single-instance");
+        }
     }
+}
+
+#[cfg(windows)]
+fn company_bootstrap_pipe_name(args: &[String]) -> Option<&str> {
+    args.windows(2)
+        .find(|pair| pair[0] == "--eyun-bootstrap-pipe")
+        .map(|pair| pair[1].as_str())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -526,7 +546,10 @@ pub fn run() {
 
     #[cfg(target_os = "windows")]
     {
+        let company_bootstrap_startup =
+            company_bootstrap_pipe_name(&std::env::args().collect::<Vec<_>>()).is_some();
         let startup_page_handled = AtomicBool::new(false);
+        let company_bootstrap_startup = company_bootstrap_startup;
         builder = builder.on_page_load(move |webview, payload| {
             if webview.label() == "main"
                 && payload.event() == tauri::webview::PageLoadEvent::Finished
@@ -534,6 +557,10 @@ pub fn run() {
                 && !startup_page_handled.swap(true, Ordering::Relaxed)
                 && !crate::settings::get_settings().silent_startup
             {
+                if company_bootstrap_startup {
+                    log::info!("逸云配置启动完成，CC Switch 保持在后台托盘运行");
+                    return;
+                }
                 let window = webview.window();
                 if let Some(main) = webview.app_handle().get_webview_window("main") {
                     window_fit::fit_to_work_area(&main);
@@ -661,18 +688,6 @@ pub fn run() {
 
             #[cfg(target_os = "windows")]
             set_windows_app_user_model_id(app.handle());
-
-            // 注册 Updater 插件（桌面端）；放在 logger 之后，确保失败可诊断。
-            #[cfg(desktop)]
-            {
-                if let Err(e) = app
-                    .handle()
-                    .plugin(tauri_plugin_updater::Builder::new().build())
-                {
-                    // 若配置不完整（如缺少 pubkey），跳过 Updater 而不中断应用
-                    log::warn!("初始化 Updater 插件失败，已跳过：{e}");
-                }
-            }
 
             // 注入 AppHandle 给 usage_events，让无 AppHandle 持有的写日志路径
             // 也能向前端推送 `usage-log-recorded`。
@@ -825,6 +840,13 @@ pub fn run() {
             crate::mode::operation::recover_on_startup(&app_state.db);
             // 上次退出或崩溃前没来得及删的 Claude 空值墓碑（切换时给开着的会话写的）接着删
             crate::services::provider::claude_direct::resume_tombstone_sweep();
+
+            #[cfg(windows)]
+            if let Some(pipe_name) = company_bootstrap_pipe_name(
+                &std::env::args().collect::<Vec<_>>(),
+            ) {
+                crate::deeplink::apply_company_bootstrap_pipe(&app_state, pipe_name);
+            }
 
             // ============================================================
             // 按表独立判断的导入逻辑（各类数据独立检查，互不影响）
