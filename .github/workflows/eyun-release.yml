@@ -6,7 +6,8 @@
 # - 编译通过后，eyun 分支快进到同步提交，并创建发布 eyun-vX.Y.Z（附 latest.json），直接设为 Latest。
 #   客户端不会自动推送，用户在“关于”页手动检查更新时才会获取。
 #   需要撤回时，在 GitHub 上把该发布的 Release label 改为 Pre-release，客户端回落到上一个正式版。
-# - 手动运行并勾选 force_rebuild：不同步上游，按当前 eyun 分支重新编译并覆盖同版本的发布文件。
+# - 手动运行并勾选 force_rebuild：不同步上游，按当前 eyun 分支重新编译并覆盖同版本的发布文件，
+#   同时更新发布说明，并把发布标签移到本次编译的提交。
 #
 # 需要的 Secrets：TAURI_SIGNING_PRIVATE_KEY、TAURI_SIGNING_PRIVATE_KEY_PASSWORD（逸云更新签名私钥）。
 # 定时触发只在默认分支上生效，仓库默认分支须为 eyun。
@@ -357,6 +358,13 @@ jobs:
           EOF
           if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --clobber release-assets/*
+            gh release edit "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --notes-file notes.md > /dev/null
+            # 页面上的 Source code 压缩包按标签指向的提交生成，标签要跟着挪到本次编译的提交。
+            # 两次编译之间若改过工作流文件，GITHUB_TOKEN 可能无权移动标签：安装包已更新，只给警告。
+            if ! gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG" \
+              -f sha="$SHA" -F force=true > /dev/null; then
+              echo "::warning::标签 $RELEASE_TAG 未能移到 $SHA，Source code 压缩包仍是旧代码。可在本地运行：gh api -X PATCH repos/$GITHUB_REPOSITORY/git/refs/tags/$RELEASE_TAG -f sha=$SHA -F force=true"
+            fi
           else
             gh release create "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" \
               --target "$SHA" --latest \
