@@ -26,6 +26,7 @@ import type { ProviderCategory } from "@/types";
 import type { AppId } from "@/lib/api";
 import {
   customUniversalProviderPreset,
+  universalProviderPresets,
   type UniversalProviderPreset,
 } from "@/config/universalProviderPresets";
 import { cn } from "@/lib/utils";
@@ -151,6 +152,16 @@ interface ProviderPresetSelectorProps {
 }
 
 /**
+ * 逸云版只展示官方预设与“自定义网关”，隐藏第三方中转商预设。
+ * 由 src/.env.production 与 src/.env.development 中的 VITE_EYUN_ONLY_OFFICIAL_PRESETS=1 开启；
+ * 单元测试不开启，让上游测试继续覆盖第三方预设的表单逻辑。逸云行为见
+ * tests/components/ProviderPresetSelector.eyun.test.tsx。
+ */
+function eyunOnlyOfficialPresets(): boolean {
+  return import.meta.env.VITE_EYUN_ONLY_OFFICIAL_PRESETS === "1";
+}
+
+/**
  * 添加供应商的预设（v7 两步）：第 1 步在添加页的内容区里选（常驻搜索 + 左侧分类 + 两列列表），
  * 第 2 步在表单最上面只剩一条「预设条」，点「更换」回到第 1 步。
  */
@@ -163,10 +174,15 @@ export function ProviderPresetSelector({
   barAction,
   claudeOfficialBlocked,
 }: Readonly<ProviderPresetSelectorProps>) {
+  const onlyOfficial = eyunOnlyOfficialPresets();
   const presetEntries = useMemo(
     () =>
-      allPresetEntries.filter(({ preset }) => preset.category === "official"),
-    [allPresetEntries],
+      onlyOfficial
+        ? allPresetEntries.filter(
+            ({ preset }) => preset.category === "official",
+          )
+        : allPresetEntries,
+    [allPresetEntries, onlyOfficial],
   );
   const step = usePresetStep();
   const registerSelector = step?.registerSelector;
@@ -615,14 +631,18 @@ function PresetPicker({
     () => getVisiblePresetRows(entries, { query, t }),
     [entries, query, t],
   );
+  const onlyOfficial = eyunOnlyOfficialPresets();
   const matchingUniversal = useMemo(
     () =>
       onUniversalPresetSelect
-        ? [customUniversalProviderPreset].filter((preset) =>
+        ? (onlyOfficial
+            ? [customUniversalProviderPreset]
+            : universalProviderPresets
+          ).filter((preset) =>
             preset.name.toLowerCase().includes(query.trim().toLowerCase()),
           )
         : [],
-    [onUniversalPresetSelect, query],
+    [onUniversalPresetSelect, onlyOfficial, query],
   );
 
   const countFor = (key: PickerCategory) => {
@@ -673,9 +693,12 @@ function PresetPicker({
 
   const nothing =
     searching &&
-    (category === "universal"
-      ? matchingUniversal.length === 0
-      : shown.length === 0);
+    (onlyOfficial
+      ? category === "universal"
+        ? matchingUniversal.length === 0
+        : shown.length === 0
+      : matching.length === 0 &&
+        (category !== "universal" || matchingUniversal.length === 0));
 
   return (
     <div className="flex h-full min-h-0 flex-col">
