@@ -96,6 +96,7 @@ jobs:
       sha: ${{ steps.result.outputs.sha }}
       tag: ${{ steps.result.outputs.tag }}
       version: ${{ steps.result.outputs.version }}
+      conflict_files: ${{ steps.conflicts.outputs.files }}
     env:
       MODE: ${{ needs.detect.outputs.mode }}
       BASE_TAG: ${{ needs.detect.outputs.base_tag }}
@@ -149,6 +150,18 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$status"
+
+      # 不管上一步是否冲突失败都记录冲突文件列表，供失败时写入 Issue 正文（而不必去翻运行日志）
+      - name: 记录冲突文件
+        if: always()
+        id: conflicts
+        run: |
+          conflict_file="$RUNNER_TEMP/conflicts.txt"
+          {
+            echo "files<<EOF"
+            [ -s "$conflict_file" ] && cat "$conflict_file"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: 检查逸云定制
         run: node .eyun/check-invariants.mjs
@@ -386,12 +399,16 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.detect.outputs.upstream_tag }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      CONFLICT_FILES: ${{ needs.sync.outputs.conflict_files }}
     steps:
       - name: Open or update issue
         run: |
           set -euo pipefail
           title="逸云版同步或发布失败：上游 $TAG"
-          body="运行记录：$RUN_URL"$'\n\n'"同步冲突时，运行摘要里列出了需要手动合并的文件。"
+          body="运行记录：$RUN_URL"
+          if [ -n "$CONFLICT_FILES" ]; then
+            body="$body"$'\n\n'"同步上游 $TAG 时与逸云改动冲突，需要在本地手动合并以下文件，然后推送到 eyun 分支："$'\n'"\`\`\`"$'\n'"$CONFLICT_FILES"$'\n'"\`\`\`"
+          fi
           number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number' 2>/dev/null || true)
           if [ -n "$number" ]; then
             gh issue comment "$number" -R "$GITHUB_REPOSITORY" --body "$body" \

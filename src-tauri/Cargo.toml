@@ -2,7 +2,7 @@
 name = "cc-switch"
 version = "4.0.60"
 description = "All-in-One Assistant for Claude Code, Codex, Gemini CLI & more AI coding tools"
-authors = ["EyunAI"]
+authors = ["Jason Young"]
 license = "MIT"
 repository = "https://github.com/farion1231/cc-switch"
 edition = "2021"
