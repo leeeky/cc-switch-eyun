@@ -5,8 +5,10 @@
 # 前提：工作区干净；.eyun/upstream-version 记录的旧标签与新标签都已拉取到本地。
 #
 # 不同步的路径：
-#   .github/                         逸云版只保留自己的工作流；GITHUB_TOKEN 也无权推送改动工作流的提交
-#   tests/config/ciWorkflow.test.ts  校验上游 ci.yml 的测试，逸云版没有 ci.yml
+#   .github/                           逸云版只保留自己的工作流；GITHUB_TOKEN 也无权推送改动工作流的提交
+#   tests/config/ciWorkflow.test.ts    校验上游 ci.yml 的测试，逸云版没有 ci.yml
+#   tests/config/releaseSecrets.test.ts 校验上游 release.yml 与其 Apple 签名步骤的测试，
+#                                       逸云版工作流文件名不同且不做 macOS/Apple 签名
 #
 # 退出码：0 成功（或已是该版本）；1 环境或参数错误；2 与逸云改动冲突，需要手动合并。
 # 设置 EYUN_CONFLICT_FILE 时，冲突文件列表会写入该文件。
@@ -37,7 +39,8 @@ patch_file="$(mktemp)"
 trap 'rm -f "$patch_file"' EXIT
 git diff --binary --full-index "$old_tag" "$new_tag" -- . \
   ':(exclude).github' \
-  ':(exclude)tests/config/ciWorkflow.test.ts' > "$patch_file"
+  ':(exclude)tests/config/ciWorkflow.test.ts' \
+  ':(exclude)tests/config/releaseSecrets.test.ts' > "$patch_file"
 
 apply_status=0
 if [ -s "$patch_file" ]; then
@@ -73,5 +76,5 @@ printf '%s\n' "$new_tag" > .eyun/upstream-version
 git add src-tauri/Cargo.lock .eyun/upstream-version
 git commit -q \
   -m "chore(eyun): 同步上游 $new_tag" \
-  -m "套用上游 $old_tag..$new_tag 的改动，不含 .github/ 与 tests/config/ciWorkflow.test.ts。"
+  -m "套用上游 $old_tag..$new_tag 的改动，不含 .github/、tests/config/ciWorkflow.test.ts 与 tests/config/releaseSecrets.test.ts。"
 echo "已同步上游 $new_tag：$(git rev-parse --short HEAD)"
