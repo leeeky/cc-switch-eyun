@@ -63,8 +63,8 @@ check(
   "app_update.rs 的自动下载开关不再固定为 false",
 );
 check(
-  /pub fn spawn_background_loop\(_app: AppHandle\) \{\}/.test(appUpdate),
-  "app_update.rs 又启动了后台定时检查",
+  /fn spawn_background_loop\([^)]*\)[\s\S]*enabled\(\)/.test(appUpdate),
+  "app_update.rs 的后台循环不再受 enabled() 开关控制",
 );
 const updateContext = read("src/contexts/UpdateContext.tsx");
 check(

@@ -16,6 +16,7 @@
 use crate::sync_utils::MutexExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -24,6 +25,12 @@ use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 /// 待安装的版本变了就发给前端：载荷是 `Option<ReadyUpdate>`，`null` 表示缓存作废了
 /// （版本被撤回），提示要收起。
 pub const UPDATE_READY_EVENT: &str = "app-update-ready";
+
+/// 启动后第一次检查的延迟：避开启动时的接管、导入等重活。
+const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
+/// 循环醒来的间隔；逸云版 [`enabled`] 固定为 `false`，这个间隔形同虚设，只影响
+/// Windows 上清理旧安装包残留的那一次性任务多久之后触发一次。
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 struct PendingUpdate {
     update: Update,
@@ -238,8 +245,112 @@ pub async fn download_latest(app: &AppHandle) -> Result<Option<ReadyUpdate>, Str
     Ok(Some(ready_update))
 }
 
-/// 上游在这里启动后台定时检查与自动下载。逸云版只允许手动更新，因此不启动任何后台任务。
-pub fn spawn_background_loop(_app: AppHandle) {}
+/// 更新器留在临时目录里的安装包目录名：`{应用名}-{x.y.z}-updater-{6 位随机字母数字}`，
+/// 对得上就返回里面的版本号。
+#[cfg(any(target_os = "windows", test))]
+fn leftover_installer_version<'a>(dir_name: &'a str, app_name: &str) -> Option<&'a str> {
+    let (version, random) = dir_name
+        .strip_prefix(app_name)?
+        .strip_prefix('-')?
+        .rsplit_once("-updater-")?;
+    (random.len() == 6 && random.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(version)
+}
+
+/// 只认 `x.y.z`：正式版的版本号都是这个格式。
+#[cfg(any(target_os = "windows", test))]
+fn parse_release_version(version: &str) -> Option<[u64; 3]> {
+    let parts = version
+        .split('.')
+        .map(|part| {
+            part.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| part.parse().ok())?
+        })
+        .collect::<Option<Vec<u64>>>()?;
+    parts.try_into().ok()
+}
+
+/// 删掉更新器留在临时目录里的旧安装包，返回清理掉的目录数。
+///
+/// Windows 上 `tauri-plugin-updater` 把 MSI 写进一个不会自动删除的临时目录，启动 msiexec 后
+/// 立刻退出进程，所以每次更新都留下一份。只处理名字完全对得上的目录，里面只删那一个 MSI，
+/// 目录空了才删；比当前版本新的可能正要安装，不碰。安装程序还占用着的，下次启动再删。
+#[cfg(any(target_os = "windows", test))]
+fn remove_leftover_installers(
+    temp_dir: &std::path::Path,
+    app_name: &str,
+    current: [u64; 3],
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(temp_dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(version) = name
+            .to_str()
+            .and_then(|name| leftover_installer_version(name, app_name))
+        else {
+            continue;
+        };
+        if parse_release_version(version).is_none_or(|version| version > current)
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+
+        let dir = entry.path();
+        let installer = dir.join(format!("{app_name}-{version}-installer.msi"));
+        let result = match std::fs::remove_file(&installer) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => std::fs::remove_dir(&dir),
+        };
+        match result {
+            Ok(()) => removed += 1,
+            Err(e) => log::warn!("清理旧安装包失败 ({}): {e}", dir.display()),
+        }
+    }
+    removed
+}
+
+#[cfg(target_os = "windows")]
+fn clean_up_leftover_installers(app: &AppHandle) {
+    let package = app.package_info();
+    let version = &package.version;
+    let removed = remove_leftover_installers(
+        &std::env::temp_dir(),
+        &package.name,
+        [version.major, version.minor, version.patch],
+    );
+    if removed > 0 {
+        log::info!("已清理 {removed} 个旧的更新安装包");
+    }
+}
+
+/// 逸云版只允许手动更新：后台循环本身照上游跑（Windows 上清理旧安装包残留的卫生工作
+/// 与开关无关，继续做），但循环里真正触发网络检查的 [`download_latest`] 仍然由
+/// [`enabled`] 把关——它固定返回 `false`，循环醒来后什么也不做。
+pub fn spawn_background_loop(app: AppHandle) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(FIRST_CHECK_DELAY).await;
+        #[cfg(target_os = "windows")]
+        {
+            let app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || clean_up_leftover_installers(&app));
+        }
+        loop {
+            if enabled() && auto_install_supported() {
+                if let Err(e) = download_latest(&app).await {
+                    log::warn!("自动更新下载失败: {e}");
+                }
+            }
+            tokio::time::sleep(CHECK_INTERVAL).await;
+        }
+    });
+}
 
 #[cfg(test)]
 mod tests {
@@ -260,5 +371,67 @@ mod tests {
         assert!(!is_installing());
         let again = begin_install();
         assert!(again.is_some());
+    }
+
+    const APP: &str = "CC Switch";
+
+    fn installer_dir(temp: &std::path::Path, version: &str, random: &str) -> std::path::PathBuf {
+        let dir = temp.join(format!("{APP}-{version}-updater-{random}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(format!("{APP}-{version}-installer.msi")), b"msi").unwrap();
+        dir
+    }
+
+    #[test]
+    fn leftover_installers_up_to_the_running_version_are_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = installer_dir(temp.path(), "4.0.9", "VJUvlP");
+        let same_version_again = installer_dir(temp.path(), "4.0.9", "a1B2c3");
+        let current = installer_dir(temp.path(), "4.0.63", "D3iWSF");
+        let newer = installer_dir(temp.path(), "4.0.64", "qXobOZ");
+        // 上次只删掉了 MSI、目录没删成
+        let empty = temp.path().join("CC Switch-4.0.8-updater-qXobOZ");
+        std::fs::create_dir(&empty).unwrap();
+
+        assert_eq!(remove_leftover_installers(temp.path(), APP, [4, 0, 63]), 4);
+
+        for dir in [old, same_version_again, current, empty] {
+            assert!(!dir.exists(), "{} should be gone", dir.display());
+        }
+        assert!(newer.join("CC Switch-4.0.64-installer.msi").is_file());
+    }
+
+    #[test]
+    fn leftover_cleanup_leaves_everything_else_in_temp_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let lookalikes = [
+            "CC Switch-4.0.61-updater-VJUvlPx",
+            "CC Switch-4.0.61-updater-VJU_lP",
+            "CC Switch-4.0.61-updater-",
+            "CC Switch-4.0-updater-VJUvlP",
+            "CC Switch-4.0.61-beta-updater-VJUvlP",
+            "CC Switch-+4.0.61-updater-VJUvlP",
+            "CC Switch-backup-updater-VJUvlP",
+            "CC Switch Dev-4.0.61-updater-VJUvlP",
+            "Other-4.0.61-updater-VJUvlP",
+            "claude-lsremote-1gRfnh",
+        ];
+        for name in lookalikes {
+            std::fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        let same_name_file = temp.path().join("CC Switch-4.0.60-updater-VJUvlP");
+        std::fs::write(&same_name_file, b"file").unwrap();
+        // 名字对得上、但里面还有别的东西：只删安装包，其余保留
+        let shared = installer_dir(temp.path(), "4.0.61", "VJUvlP");
+        std::fs::write(shared.join("notes.txt"), b"mine").unwrap();
+
+        assert_eq!(remove_leftover_installers(temp.path(), APP, [4, 0, 63]), 0);
+
+        for name in lookalikes {
+            assert!(temp.path().join(name).is_dir(), "{name} should stay");
+        }
+        assert!(same_name_file.is_file());
+        assert!(shared.join("notes.txt").is_file());
+        assert!(!shared.join("CC Switch-4.0.61-installer.msi").exists());
     }
 }
